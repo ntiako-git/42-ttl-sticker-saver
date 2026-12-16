@@ -1,72 +1,80 @@
 // ==UserScript==
-// @name         42 TTL Sticker Saver (Test)
-// @namespace    https://42.fr/
-// @version      0.5.0
-// @description  Compte les instances uniques de stickers, gere FR/EN via localStorage.lang, masque l'expiration et tooltips TTL, normalise l'anneau SVG
-// @match        https://intra.42.tech/student/home
-// @grant        none
+// @name         42 TTL Sticker Saver
+// @namespace    https://github.com/ntiako-git/42-ttl-sticker-saver
+// @version      1.0.1
+// @description  Garde en local les stickers du LMS TTL de 42 (même expirés) et affiche le total par sticker. Aucune donnée ne quitte ton navigateur.
+// @match        https://intra.42.tech/*
+// @run-at       document-idle
+// @noframes
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // ==/UserScript==
+//
+// @updateURL    https://raw.githubusercontent.com/<toi>/<repo>/main/42-ttl-sticker-saver.user.js
+// @downloadURL  https://raw.githubusercontent.com/<toi>/<repo>/main/42-ttl-sticker-saver.user.js
 
 (function () {
     "use strict";
 
-    const STORAGE_KEY = "ttl_sticker_archive_v2";
-    const STYLE_ID = "ttl-sticker-saver-styles";
-    const TARGET_PATH = "/student/home";
+    // ---------------------------------------------------------------- Réglages
+    const CONFIG = {
+        hideExpiry: true,          // masque les compte à rebours / dates d'expiration
+        markArchived: false,       // true = petite étiquette "expiré" sur les stickers archivés (désactivé : ils ressemblent aux vrais)
+        debounceMs: 500,           // délai après la dernière mutation du DOM avant de scanner
+        archiveDelayMs: 2500,      // attente avant d'afficher l'archive si la grille de cadeaux n'est pas (encore) là
+        baseToleranceMs: 30 * 60 * 1000, // marge de rapprochement entre deux lectures du même sticker
+        maxGlyphs: 8
+    };
 
-    // Identifiants canoniques (sans accent, independants de la langue) + alias FR/EN normalises
-    const STICKER_CATALOG = {
-        cookie: {
-            aliases: ["cookie"],
-            labels: { fr: "Cookie", en: "Cookie" }
+    const STORAGE_KEY = "ttl_sticker_saver_v3";
+    const LEGACY_KEY = "ttl_sticker_archive_v2"; // ancien format (v0.5), migré automatiquement
+    const HOME_PATH = "/student/home";
+    const WINS = '[data-tour="home-wins"]';
+    const STYLE_ID = "ttl-sticker-saver-styles";
+    const HOUR = 3600 * 1000;
+
+    // Noms connus (sert uniquement à relier FR/EN sans attendre d'avoir vu les deux langues).
+    // Les nouveaux stickers n'ont PAS besoin d'être ajoutés ici : ils sont détectés automatiquement.
+    const SEED = {
+        cookie: { fr: "Cookie", en: "Cookie" },
+        flower: { fr: "Fleur", en: "Flower" },
+        trophy: { fr: "Troph\u00e9e", en: "Trophy" },
+        towel: { fr: "Serviette", en: "Towel" },
+        coffee: { fr: "Caf\u00e9", en: "Coffee" }
+    };
+
+    const I18N = {
+        fr: {
+            gifts: "Cadeaux", archived: "expir\u00e9", total: "Total",
+            menuStats: "Stickers : statistiques", menuExport: "Stickers : exporter (JSON)",
+            menuImport: "Stickers : importer (JSON)", menuReset: "Stickers : tout r\u00e9initialiser",
+            empty: "Aucun sticker enregistr\u00e9 pour l'instant.",
+            resetAsk: "Effacer TOUS les stickers enregistr\u00e9s par le script ? (action irr\u00e9versible, pense \u00e0 exporter avant)",
+            importOk: "Import termin\u00e9.", importKo: "Fichier invalide."
         },
-        flower: {
-            aliases: ["fleur", "flower"],
-            labels: { fr: "Fleur", en: "Flower" }
-        },
-        trophy: {
-            aliases: ["trophee", "trophy"],
-            labels: { fr: "Troph\u00e9e", en: "Trophy" }
-        },
-        towel: {
-            aliases: ["serviette", "towel"],
-            labels: { fr: "Serviette", en: "Towel" }
-        },
-        coffee: {
-            aliases: ["cafe", "coffee"],
-            labels: { fr: "Caf\u00e9", en: "Coffee" }
+        en: {
+            gifts: "Gifts", archived: "expired", total: "Total",
+            menuStats: "Stickers: stats", menuExport: "Stickers: export (JSON)",
+            menuImport: "Stickers: import (JSON)", menuReset: "Stickers: reset everything",
+            empty: "No sticker saved yet.",
+            resetAsk: "Erase ALL stickers saved by the script? (cannot be undone, export first)",
+            importOk: "Import done.", importKo: "Invalid file."
         }
     };
 
-    const WINS_SECTION_SELECTOR = '[data-tour="home-wins"]';
-    const GIFTS_GRID_SELECTOR = '[data-tour="home-wins"] .grid';
-
-    const SETTLE_DELAY_MS = 650;
-    const MAX_WAIT_MS = 8000;
-
-    const MAX_BACKWARD_CLOCK_DRIFT_MS = 60 * 1000;
-    const MAX_UNEXPLAINED_JUMP_MS = 6 * 3600 * 1000;
-
-    const DEFAULT_STATE = {
-        stickers: {},
-        clockGuard: { lastWallMs: null, lastMonoMs: null, clockTampered: false }
-    };
-
-    let isRunning = false;
-    let observer = null;
-    let debounceTimer = null;
-    let settleTimer = null;
-    let waitStartMono = null;
-    let lastPathname = window.location.pathname;
-    let lastLang = getSiteLang();
-
-    function getSiteLang() {
+    // ---------------------------------------------------------------- Utilitaires
+    function getLang() {
         try {
-            const raw = (localStorage.getItem("lang") || "").toLowerCase().trim();
-            return raw === "en" ? "en" : "fr";
+            const raw = (localStorage.getItem("lang") || document.documentElement.lang || "").toLowerCase().trim();
+            return raw.startsWith("en") ? "en" : "fr";
         } catch {
             return "fr";
         }
+    }
+
+    function t() {
+        return I18N[getLang()];
     }
 
     function normalizeText(str) {
@@ -78,296 +86,352 @@
             .toLowerCase();
     }
 
-    function resolveCanonicalId(rawName) {
-        const norm = normalizeText(rawName);
-        if (!norm) return null;
-
-        for (const [id, cfg] of Object.entries(STICKER_CATALOG)) {
-            if (id === norm || cfg.aliases.includes(norm)) {
-                return id;
-            }
+    function hashString(str) {
+        let h = 0x811c9dc5;
+        for (let i = 0; i < str.length; i++) {
+            h ^= str.charCodeAt(i);
+            h = Math.imul(h, 0x01000193);
         }
-        return null;
+        return (h >>> 0).toString(36);
     }
 
-    function getStickerLabel(canonicalId, lang = getSiteLang()) {
-        const cfg = STICKER_CATALOG[canonicalId];
-        if (!cfg) return canonicalId;
-        return cfg.labels[lang] || cfg.labels.fr || canonicalId;
-    }
-
-    function ensureStyles() {
-        if (document.getElementById(STYLE_ID)) return;
-        const style = document.createElement("style");
-        style.id = STYLE_ID;
-        style.textContent =
-            '[data-ttl-hidden-expiry="true"],[data-ttl-decorative-ring="true"]{display:none!important}' +
-            '[data-scope="tooltip"][data-part="positioner"]:has([role="tooltip"]),[role="tooltip"]{transition:none!important}';
-        (document.head || document.documentElement).appendChild(style);
-    }
-
-    function isHomePage() {
-        return window.location.pathname === TARGET_PATH;
-    }
-
-    function removeAllReinjected() {
-        document.querySelectorAll("[data-ttl-reinjected]").forEach((el) => el.remove());
-    }
-
-    // Normalise une cle d'instance vers l'ID canonique (ex. "Trophée|exp6h:83218|#0" -> "trophy|exp6h:83218|#0")
-    function normalizeInstanceKey(key) {
-        if (typeof key !== "string") return "";
-        const parts = key.split("|");
-        if (parts.length < 2) return normalizeText(key);
-        const canonId = resolveCanonicalId(parts[0]) || normalizeText(parts[0]);
-        parts[0] = canonId;
-        return parts.join("|");
-    }
-
-    // Fusionne et dedoublonne les anciennes entrees (ex. "Trophee" et "Trophee" / doublons seenKeys)
-    function migrateAndDeduplicateStickers(rawStickers) {
-        const merged = {};
-        if (!rawStickers || typeof rawStickers !== "object") return merged;
-
-        for (const [rawKey, rawEntry] of Object.entries(rawStickers)) {
-            if (!rawEntry || typeof rawEntry !== "object") continue;
-            const canonId = resolveCanonicalId(rawKey) || normalizeText(rawKey);
-            if (!canonId) continue;
-
-            if (!merged[canonId]) {
-                merged[canonId] = {
-                    count: 0,
-                    templateHtml: "",
-                    seenKeys: []
-                };
-            }
-
-            const target = merged[canonId];
-            if (typeof rawEntry.templateHtml === "string" && rawEntry.templateHtml) {
-                target.templateHtml = rawEntry.templateHtml;
-            }
-
-            const rawSeen = Array.isArray(rawEntry.seenKeys) ? rawEntry.seenKeys : [];
-            for (const sk of rawSeen) {
-                const normKey = normalizeInstanceKey(sk);
-                if (normKey && !target.seenKeys.includes(normKey)) {
-                    target.seenKeys.push(normKey);
-                }
-            }
-
-            // Corrige les surcomptages accidentels quand aucune nouvelle cle unique n'a ete ajoutee
-            const numericCount = typeof rawEntry.count === "number" && rawEntry.count >= 0 ? rawEntry.count : 0;
-            if (target.seenKeys.length > 0) {
-                target.count = Math.min(numericCount || target.seenKeys.length, target.seenKeys.length);
-            } else {
-                target.count = Math.max(target.count, numericCount);
-            }
-        }
-
-        return merged;
-    }
-
-    function loadState() {
-        try {
-            const raw = localStorage.getItem(STORAGE_KEY);
-            if (!raw) return structuredClone(DEFAULT_STATE);
-            const parsed = JSON.parse(raw);
-            return {
-                stickers: migrateAndDeduplicateStickers(parsed.stickers),
-                clockGuard: {
-                    lastWallMs: typeof parsed.clockGuard?.lastWallMs === "number" ? parsed.clockGuard.lastWallMs : null,
-                    lastMonoMs: typeof parsed.clockGuard?.lastMonoMs === "number" ? parsed.clockGuard.lastMonoMs : null,
-                    clockTampered: Boolean(parsed.clockGuard?.clockTampered)
-                }
-            };
-        } catch {
-            return structuredClone(DEFAULT_STATE);
-        }
-    }
-
-    function saveState(state) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    }
-
-    function evaluateClockIntegrity(state) {
-        const nowWall = Date.now();
-        const nowMono = performance.now();
-        const guard = state.clockGuard;
-        let allowIncrement = true;
-
-        if (typeof guard.lastWallMs === "number") {
-            const wallDelta = nowWall - guard.lastWallMs;
-            if (wallDelta < -MAX_BACKWARD_CLOCK_DRIFT_MS) {
-                guard.clockTampered = true;
-                allowIncrement = false;
-            }
-            if (typeof guard.lastMonoMs === "number" && nowMono >= guard.lastMonoMs) {
-                const driftVsMono = Math.abs(wallDelta - (nowMono - guard.lastMonoMs));
-                if (driftVsMono > MAX_UNEXPLAINED_JUMP_MS) {
-                    guard.clockTampered = true;
-                    allowIncrement = false;
-                }
-            }
-            if (guard.clockTampered && nowWall < guard.lastWallMs - MAX_BACKWARD_CLOCK_DRIFT_MS) {
-                allowIncrement = false;
-            } else if (guard.clockTampered && wallDelta >= 0 && wallDelta < MAX_UNEXPLAINED_JUMP_MS) {
-                guard.clockTampered = false;
-            }
-        }
-
-        if (!guard.clockTampered || typeof guard.lastWallMs !== "number" || nowWall > guard.lastWallMs) {
-            guard.lastWallMs = nowWall;
-            guard.lastMonoMs = nowMono;
-        }
-
-        return allowIncrement;
+    function isHome() {
+        return window.location.pathname.replace(/\/+$/, "") === HOME_PATH;
     }
 
     function isExpiryString(txt) {
         const clean = normalizeText(txt);
         if (!clean) return false;
         return (
-            /disparait\s+dans/i.test(clean) ||
-            /disappears\s+in/i.test(clean) ||
-            /expires?\s+in/i.test(clean) ||
-            /\bencore\s+\d/i.test(clean) ||
-            /\bleft\b/i.test(clean) ||
-            /\b\d+\s*[jd]\s+\d+\s*h\b/i.test(clean) ||
-            /\b\d{1,2}\s+(janv|fevr|mars|avr|mai|juin|juil|aout|sept|oct|nov|dec)\b/i.test(clean) ||
-            /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/i.test(clean)
+            /disparait\s+dans/.test(clean) ||
+            /disappears\s+in/.test(clean) ||
+            /expires?\s+in/.test(clean) ||
+            /\bencore\s+\d/.test(clean) ||
+            /\b\d+\s*[jd]\s+\d+\s*h\b/.test(clean) ||
+            /\b\d+\s*h\s+\d+\s*m/.test(clean) ||
+            /\b\d{1,2}\s+(janv|fevr|mars|avr|mai|juin|juil|aout|sept|oct|nov|dec)/.test(clean) ||
+            /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b/.test(clean)
         );
     }
 
-    function hideExpiryTooltips() {
-        document.querySelectorAll('[role="tooltip"],[data-scope="tooltip"][data-part="content"]').forEach((contentEl) => {
-            if (!isExpiryString(contentEl.textContent || "")) return;
-            const pos = contentEl.closest('[data-scope="tooltip"][data-part="positioner"]') || contentEl;
-            if (pos.getAttribute("data-ttl-hidden-expiry") !== "true") {
-                pos.setAttribute("data-ttl-hidden-expiry", "true");
-                pos.style.setProperty("display", "none", "important");
-                pos.style.setProperty("visibility", "hidden", "important");
-                pos.style.setProperty("opacity", "0", "important");
-                pos.style.setProperty("pointer-events", "none", "important");
+    // "1d 18h", "1j 18h", "5h 20m", "45m"... -> { ms, prec }
+    // Les unités sont tronquées par le site : la valeur réelle est dans [ms, ms + prec[
+    function parseRemaining(text) {
+        const s = normalizeText(text);
+        const d = s.match(/(\d+)\s*[dj]\b/);
+        const h = s.match(/(\d+)\s*h\b/);
+        const m = s.match(/(\d+)\s*m(?:in)?\b/);
+        if (!d && !h && !m) return null;
+        const ms =
+            Number(d ? d[1] : 0) * 24 * HOUR +
+            Number(h ? h[1] : 0) * HOUR +
+            Number(m ? m[1] : 0) * 60 * 1000;
+        return { ms, prec: m ? 60 * 1000 : HOUR };
+    }
+
+    // ---------------------------------------------------------------- Stockage
+    const hasGM = typeof GM_getValue === "function" && typeof GM_setValue === "function";
+
+    function readRaw() {
+        try {
+            if (hasGM) {
+                const v = GM_getValue(STORAGE_KEY, "");
+                if (v) return v;
             }
+        } catch { /* ignore */ }
+        try {
+            return localStorage.getItem(STORAGE_KEY);
+        } catch {
+            return null;
+        }
+    }
+
+    // Double écriture : si l'un des deux est vidé (logout du site, "effacer les données"), l'autre sert de secours.
+    function writeRaw(str) {
+        try { if (hasGM) GM_setValue(STORAGE_KEY, str); } catch { /* ignore */ }
+        try { localStorage.setItem(STORAGE_KEY, str); } catch { /* ignore */ }
+    }
+
+    function emptyState() {
+        return { v: 3, stickers: {} };
+    }
+
+    function num(v, fallback) {
+        return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+    }
+
+    function sanitizeState(raw) {
+        const out = emptyState();
+        if (!raw || typeof raw !== "object" || !raw.stickers || typeof raw.stickers !== "object") return out;
+
+        for (const [id, s] of Object.entries(raw.stickers)) {
+            if (!s || typeof s !== "object") continue;
+            const names = {};
+            for (const l of ["fr", "en"]) {
+                if (s.names && typeof s.names[l] === "string" && s.names[l]) names[l] = s.names[l].slice(0, 80);
+            }
+            const glyphs = Array.isArray(s.glyphs)
+                ? s.glyphs.filter((g) => typeof g === "string").slice(0, CONFIG.maxGlyphs)
+                : [];
+            const instances = (Array.isArray(s.instances) ? s.instances : [])
+                .filter((i) => i && typeof i === "object")
+                .slice(0, 5000)
+                .map((i) => ({
+                    exp: num(i.exp, null),
+                    prec: num(i.prec, HOUR) > 0 ? num(i.prec, HOUR) : HOUR,
+                    first: num(i.first, 0),
+                    last: num(i.last, 0)
+                }));
+            out.stickers[String(id).slice(0, 64)] = {
+                names,
+                glyphs,
+                badge: typeof s.badge === "string" && s.badge.length < 20000 ? s.badge : "",
+                instances
+            };
+        }
+        return out;
+    }
+
+    function migrateLegacy() {
+        const state = emptyState();
+        let parsed;
+        try {
+            parsed = JSON.parse(localStorage.getItem(LEGACY_KEY) || "null");
+        } catch {
+            return null;
+        }
+        if (!parsed || typeof parsed.stickers !== "object" || !parsed.stickers) return null;
+
+        for (const [id, entry] of Object.entries(parsed.stickers)) {
+            if (!SEED[id] || !entry || typeof entry !== "object") continue;
+            const instances = [];
+            for (const key of Array.isArray(entry.seenKeys) ? entry.seenKeys : []) {
+                const m = String(key).match(/exp6h:(\d+)/);
+                const exp = m ? Number(m[1]) * 6 * HOUR : null;
+                instances.push({ exp, prec: 6 * HOUR, first: exp || 0, last: exp || 0 });
+            }
+            const wanted = typeof entry.count === "number" ? entry.count : instances.length;
+            while (instances.length < wanted) instances.push({ exp: null, prec: HOUR, first: 0, last: 0 });
+
+            let badge = "";
+            if (typeof entry.templateHtml === "string") {
+                const el = parseBadge(entry.templateHtml);
+                if (el) badge = el.outerHTML;
+            }
+            state.stickers[id] = { names: Object.assign({}, SEED[id]), glyphs: [], badge, instances };
+        }
+        return state;
+    }
+
+    function loadState() {
+        const raw = readRaw();
+        if (raw) {
+            try {
+                return sanitizeState(JSON.parse(raw));
+            } catch { /* retombe sur la migration / état vide */ }
+        }
+        const migrated = migrateLegacy();
+        if (migrated) {
+            saveState(migrated);
+            return migrated;
+        }
+        return emptyState();
+    }
+
+    function saveState(state) {
+        writeRaw(JSON.stringify(state));
+    }
+
+    // ---------------------------------------------------------------- Lecture des cartes
+    function glyphSignature(svg) {
+        const attrs = ["d", "cx", "cy", "r", "x", "y", "width", "height", "points", "x1", "x2", "y1", "y2"];
+        return Array.from(svg.querySelectorAll("*"))
+            .map((el) => el.tagName + ":" + attrs.map((a) => el.getAttribute(a) || "").join(","))
+            .join("|");
+    }
+
+    function readCard(card, now) {
+        const label = card.getAttribute("aria-label") || "";
+        const nameEl = card.querySelector("span.font-semibold");
+        const name = ((nameEl && nameEl.textContent) || label.split(",")[0] || "").trim();
+
+        const commaAt = label.indexOf(",");
+        let remaining = commaAt >= 0 ? parseRemaining(label.slice(commaAt + 1)) : null;
+        if (!remaining) {
+            for (const el of card.querySelectorAll("span,p,time,small")) {
+                if (el.hasAttribute("data-ttl-counter")) continue;
+                if (isExpiryString(el.textContent) && (remaining = parseRemaining(el.textContent))) break;
+            }
+        }
+
+        const glyphSvg = card.querySelector(".geodesic-glyph-slot svg");
+        const sig = glyphSvg ? glyphSignature(glyphSvg) : "";
+
+        return {
+            name,
+            glyph: sig ? hashString(sig) : null,
+            exp: remaining ? now + remaining.ms + remaining.prec / 2 : null,
+            prec: remaining ? remaining.prec : HOUR
+        };
+    }
+
+    // ---------------------------------------------------------------- Identité des stickers (indépendante de la langue)
+    function newSticker() {
+        return { names: {}, glyphs: [], badge: "", instances: [] };
+    }
+
+    // Retourne l'id du sticker correspondant à la carte (le crée au besoin).
+    function resolveSticker(state, info, lang) {
+        const wantedName = normalizeText(info.name);
+        let id = null;
+        let changed = false;
+
+        if (info.glyph) {
+            id = Object.keys(state.stickers).find((k) => state.stickers[k].glyphs.includes(info.glyph)) || null;
+        }
+        if (!id && wantedName) {
+            id = Object.keys(state.stickers).find((k) => normalizeText(state.stickers[k].names[lang]) === wantedName) || null;
+        }
+        if (!id && wantedName) {
+            const seedId = Object.keys(SEED).find((k) => normalizeText(SEED[k][lang]) === wantedName);
+            if (seedId) {
+                id = seedId;
+                if (!state.stickers[id]) {
+                    state.stickers[id] = newSticker();
+                    state.stickers[id].names = Object.assign({}, SEED[id]);
+                    changed = true;
+                }
+            }
+        }
+        if (!id) {
+            id = info.glyph ? "g" + info.glyph : "n" + hashString(wantedName || String(Math.random()));
+            if (!state.stickers[id]) state.stickers[id] = newSticker();
+            changed = true;
+        }
+
+        const s = state.stickers[id];
+        if (info.name && s.names[lang] !== info.name) {
+            s.names[lang] = info.name;
+            changed = true;
+        }
+        if (info.glyph && !s.glyphs.includes(info.glyph)) {
+            s.glyphs.push(info.glyph);
+            if (s.glyphs.length > CONFIG.maxGlyphs) s.glyphs.shift();
+            changed = true;
+        }
+        return { id, changed };
+    }
+
+    // ---------------------------------------------------------------- Dédoublonnage par proximité d'expiration
+    // Chaque exemplaire = un instant d'expiration estimé. Une carte visible est rattachée à l'exemplaire
+    // connu le plus proche (un pour un) ; sinon c'est un nouvel exemplaire -> +1.
+    function reconcile(sticker, estimates, now) {
+        let changed = false;
+        const pairs = [];
+        estimates.forEach((e, ei) => {
+            if (e.exp == null) return;
+            sticker.instances.forEach((inst, ii) => {
+                if (inst.exp == null) return;
+                const tol = (e.prec + inst.prec) / 2 + CONFIG.baseToleranceMs;
+                const diff = Math.abs(e.exp - inst.exp);
+                if (diff <= tol) pairs.push({ ei, ii, diff });
+            });
+        });
+        pairs.sort((a, b) => a.diff - b.diff);
+
+        const usedE = new Set();
+        const usedI = new Set();
+        for (const p of pairs) {
+            if (usedE.has(p.ei) || usedI.has(p.ii)) continue;
+            usedE.add(p.ei);
+            usedI.add(p.ii);
+            const inst = sticker.instances[p.ii];
+            const e = estimates[p.ei];
+            if (e.prec <= inst.prec && (inst.exp !== e.exp || inst.prec !== e.prec)) {
+                inst.exp = e.exp;
+                inst.prec = e.prec;
+                changed = true;
+            }
+            if (now - inst.last > 5 * 60 * 1000) {
+                inst.last = now;
+                changed = true;
+            }
+        }
+
+        estimates.forEach((e, ei) => {
+            if (usedE.has(ei)) return;
+            if (e.exp == null) {
+                // Expiration illisible : on rattache à un exemplaire "sans date" vu récemment, sinon nouveau.
+                const idx = sticker.instances.findIndex(
+                    (inst, ii) => inst.exp == null && !usedI.has(ii) && now - inst.last < 72 * HOUR
+                );
+                if (idx >= 0) {
+                    usedI.add(idx);
+                    sticker.instances[idx].last = now;
+                    changed = true;
+                    return;
+                }
+            }
+            sticker.instances.push({ exp: e.exp, prec: e.prec, first: now, last: now });
+            changed = true;
+        });
+
+        return changed;
+    }
+
+    // ---------------------------------------------------------------- DOM : styles, masquage, anneaux
+    function ensureStyles() {
+        if (document.getElementById(STYLE_ID)) return;
+        const style = document.createElement("style");
+        style.id = STYLE_ID;
+        style.textContent =
+            '[data-ttl-hidden-expiry="true"],[data-ttl-decorative-ring="true"]{display:none!important}' +
+            '[role="tooltip"]{transition:none!important}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function hideExpiryTooltips() {
+        document.querySelectorAll('[role="tooltip"]').forEach((el) => {
+            if (!isExpiryString(el.textContent || "")) return;
+            const pos = el.closest('[data-scope="tooltip"][data-part="positioner"]') || el;
+            pos.setAttribute("data-ttl-hidden-expiry", "true");
         });
     }
 
-    function normalizeStickerRings(root) {
-        if (!root) return;
+    function hideExpiryTexts(card) {
+        card.querySelectorAll("span,p,time,small").forEach((el) => {
+            if (el.hasAttribute("data-ttl-counter") || el.querySelector("svg")) return;
+            if (isExpiryString(el.textContent || "")) el.setAttribute("data-ttl-hidden-expiry", "true");
+        });
+    }
+
+    function normalizeRings(root) {
         root.querySelectorAll('svg[viewBox="0 0 64 64"]').forEach((svg) => {
             svg.querySelectorAll("circle").forEach((circle) => {
-                const dashArray = (circle.getAttribute("stroke-dasharray") || "").trim();
+                const parts = (circle.getAttribute("stroke-dasharray") || "").trim().split(/\s+/).filter(Boolean);
                 const radius = Number(circle.getAttribute("r") || "0");
-                const pathLength = circle.getAttribute("pathLength");
-                const parts = dashArray.split(/\s+/).filter(Boolean);
+                const dotted = parts.length === 2 && Number(parts[0]) <= 3 && Number(parts[1]) <= 3;
+                const smallDot = radius > 0 && radius <= 3.5;
 
-                const isDottedRing = parts.length === 2 && Number(parts[0]) <= 3 && Number(parts[1]) <= 3;
-                const isSmallDot = radius > 0 && radius <= 3.5;
-
-                if (isDottedRing || isSmallDot) {
-                    if (circle.getAttribute("data-ttl-decorative-ring") !== "true") {
-                        circle.setAttribute("data-ttl-decorative-ring", "true");
-                    }
+                if (dotted || smallDot) {
+                    circle.setAttribute("data-ttl-decorative-ring", "true");
                     return;
                 }
-
-                if (pathLength === "100" || parts.length === 2) {
+                if (circle.getAttribute("pathLength") === "100" || parts.length === 2) {
                     circle.setAttribute("pathLength", "100");
-                    if (circle.getAttribute("stroke-dasharray") !== "100 100") {
-                        circle.setAttribute("stroke-dasharray", "100 100");
-                    }
-                    if (circle.getAttribute("stroke-dashoffset") !== "0") {
-                        circle.setAttribute("stroke-dashoffset", "0");
-                    }
+                    if (circle.getAttribute("stroke-dasharray") !== "100 100") circle.setAttribute("stroke-dasharray", "100 100");
+                    if (circle.getAttribute("stroke-dashoffset") !== "0") circle.setAttribute("stroke-dashoffset", "0");
                 }
             });
         });
     }
 
-    function parseExpirationBucket(text, nowWall) {
-        const clean = normalizeText(text);
-        const daysMatch = clean.match(/(\d+)\s*[jd]/i);
-        const hoursMatch = clean.match(/(\d+)\s*h/i);
-        const minsMatch = clean.match(/(\d+)\s*m(?:in)?/i);
-
-        if (daysMatch || hoursMatch || minsMatch) {
-            const totalHours =
-                Number(daysMatch?.[1] || 0) * 24 +
-                Number(hoursMatch?.[1] || 0) +
-                Number(minsMatch?.[1] || 0) / 60;
-            const bucket6h = Math.round((nowWall + totalHours * 3600 * 1000) / (6 * 3600 * 1000));
-            return "exp6h:" + bucket6h;
-        }
-
-        const slashDateMatch = clean.match(/\b(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})\b/);
-        if (slashDateMatch) {
-            const year = slashDateMatch[3].length === 2 ? "20" + slashDateMatch[3] : slashDateMatch[3];
-            return "date:" + year + "-" + slashDateMatch[2].padStart(2, "0") + "-" + slashDateMatch[1].padStart(2, "0");
-        }
-
-        const frDateMatch = clean.match(/\b(\d{1,2})\s+(janv|fevr|mars|avr|mai|juin|juil|aout|sept|oct|nov|dec)\S*\s+(\d{4})\b/i);
-        if (frDateMatch) {
-            return "frdate:" + frDateMatch[1] + "_" + frDateMatch[2].slice(0, 3).toUpperCase() + "_" + frDateMatch[3];
-        }
-
-        const enDateMatch = clean.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\S*\s+(\d{1,2}),?\s+(\d{4})\b/i);
-        if (enDateMatch) {
-            return "endate:" + enDateMatch[2].padStart(2, "0") + "_" + enDateMatch[1].slice(0, 3).toUpperCase() + "_" + enDateMatch[3];
-        }
-
-        return "exp:unknown";
-    }
-
-    // Recherche une carte native correspondant a un identifiant canonique (FR ou EN)
-    function findStickerCardByCanonicalId(canonicalId) {
-        const scope = document.querySelector(WINS_SECTION_SELECTOR) || document.body;
-        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
-        let node;
-
-        while ((node = walker.nextNode())) {
-            const resolved = resolveCanonicalId(node.nodeValue);
-            if (resolved !== canonicalId) continue;
-
-            let el = node.parentElement;
-            if (!el || el.closest("[data-ttl-reinjected]")) continue;
-
-            const textLen = normalizeText(node.nodeValue).length;
-            for (let i = 0; i < 5 && el && el.parentElement; i++) {
-                if (el.tagName === "BUTTON" || (el.parentElement.childElementCount > 1 && normalizeText(el.innerText).length > textLen)) {
-                    break;
-                }
-                el = el.parentElement;
-            }
-            if (el && !el.closest("[data-ttl-reinjected]")) return el;
-        }
-        return null;
-    }
-
-    function hideExpirationTexts(card, nowWall) {
-        if (!card) return "exp:none";
-        let bucket = "exp:none";
-
-        card.querySelectorAll("p,span,div,time,small").forEach((el) => {
-            if (el === card || el.contains(card) || el.hasAttribute("data-ttl-counter")) return;
-            const txt = (el.textContent || "").trim();
-            if (!txt || !isExpiryString(txt)) return;
-
-            if (bucket === "exp:none") bucket = parseExpirationBucket(txt, nowWall);
-            if (el.getAttribute("data-ttl-hidden-expiry") !== "true") {
-                el.setAttribute("data-ttl-hidden-expiry", "true");
-            }
-        });
-
-        const aria = card.getAttribute("aria-label") || "";
-        if (bucket === "exp:none" && aria) {
-            bucket = parseExpirationBucket(aria, nowWall);
-        }
-        return bucket;
-    }
-
-    function applyCounterBadge(card, count) {
-        if (!card) return;
+    function setCounter(card, count) {
         let badge = card.querySelector("[data-ttl-counter]");
+        if (count == null) {
+            if (badge) badge.remove();
+            return;
+        }
         if (!badge) {
             badge = document.createElement("p");
             badge.setAttribute("data-ttl-counter", "true");
@@ -375,239 +439,338 @@
             badge.style.marginTop = "4px";
             card.appendChild(badge);
         }
-        if (badge.textContent !== "x" + count) {
-            badge.textContent = "x" + count;
-        }
+        const txt = "x" + count;
+        if (badge.textContent !== txt) badge.textContent = txt;
     }
 
-    // Met a jour le libelle visible du sticker selon la langue courante ("fr" ou "en")
-    function syncCardLanguageLabel(card, canonicalId, lang) {
-        if (!card) return;
-        const desiredLabel = getStickerLabel(canonicalId, lang);
-        const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-        let node;
-        while ((node = walker.nextNode())) {
-            if (resolveCanonicalId(node.nodeValue) === canonicalId) {
-                if (node.nodeValue !== desiredLabel) {
-                    node.nodeValue = desiredLabel;
-                }
-                break;
-            }
-        }
-    }
-
-    function buildCleanTemplate(card) {
-        const clone = card.cloneNode(true);
-        clone.querySelectorAll("[data-ttl-counter]").forEach((n) => n.remove());
-        clone.removeAttribute("id");
+    // ---------------------------------------------------------------- Badge (visuel) : capture et reconstruction sûre
+    function captureBadge(card) {
+        const el = card.querySelector(".geodesic-badge");
+        if (!el) return "";
+        const clone = el.cloneNode(true);
         clone.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
-        return clone.outerHTML;
+        clone.querySelectorAll("[data-ttl-hidden-expiry]").forEach((n) => n.removeAttribute("data-ttl-hidden-expiry"));
+        const html = clone.outerHTML;
+        return html.length < 20000 ? html : "";
     }
 
-    function cleanupDuplicateReinjected(visibleCanonicalIds) {
-        document.querySelectorAll("[data-ttl-reinjected]").forEach((el) => {
-            const canonId = resolveCanonicalId(el.getAttribute("data-ttl-reinjected")) || el.getAttribute("data-ttl-reinjected");
-            if (visibleCanonicalIds.has(canonId)) {
-                el.remove();
-            }
-        });
-    }
+    // On ne réinjecte jamais du HTML brut : on parse, on filtre, puis on importe les noeuds.
+    function parseBadge(html) {
+        if (typeof html !== "string" || !html) return null;
+        const doc = new DOMParser().parseFromString("<body>" + html + "</body>", "text/html");
+        const root = doc.body.querySelector(".geodesic-badge") || doc.body.firstElementChild;
+        if (!root) return null;
 
-    function fadeInElement(el) {
-        el.style.opacity = "0";
-        el.style.transition = "opacity 220ms ease";
-        requestAnimationFrame(() => {
-            el.style.opacity = "1";
-        });
-    }
-
-    function reinjectMissingStickers(state, visibleCanonicalIds, nowWall, targetGrid, lang) {
-        if (!targetGrid) return;
-
-        Object.entries(state.stickers).forEach(([canonicalId, entry]) => {
-            if (!entry || entry.count <= 0 || !entry.templateHtml || visibleCanonicalIds.has(canonicalId)) return;
-
-            const existing = targetGrid.querySelectorAll('[data-ttl-reinjected="' + CSS.escape(canonicalId) + '"]');
-            if (existing.length > 1) {
-                for (let i = 1; i < existing.length; i++) existing[i].remove();
-            }
-            if (existing.length === 1) {
-                const cardEl = existing[0].firstElementChild || existing[0];
-                syncCardLanguageLabel(cardEl, canonicalId, lang);
-                normalizeStickerRings(cardEl);
-                applyCounterBadge(cardEl, entry.count);
-                return;
-            }
-
-            const wrapper = document.createElement("div");
-            wrapper.setAttribute("data-ttl-reinjected", canonicalId);
-            wrapper.innerHTML = entry.templateHtml;
-
-            const reinjectedCard = wrapper.firstElementChild || wrapper;
-            hideExpirationTexts(reinjectedCard, nowWall);
-            syncCardLanguageLabel(reinjectedCard, canonicalId, lang);
-            normalizeStickerRings(reinjectedCard);
-            applyCounterBadge(reinjectedCard, entry.count);
-            targetGrid.appendChild(wrapper);
-            fadeInElement(wrapper);
-        });
-    }
-
-    function run({ allowReinject = true } = {}) {
-        if (isRunning) return;
-        isRunning = true;
-
-        try {
-            ensureStyles();
-            hideExpiryTooltips();
-
-            const currentLang = getSiteLang();
-            if (currentLang !== lastLang) {
-                lastLang = currentLang;
-                removeAllReinjected();
-            }
-
-            if (!isHomePage()) {
-                removeAllReinjected();
-                return;
-            }
-
-            const state = loadState();
-            const allowIncrement = evaluateClockIntegrity(state);
-            const nowWall = Date.now();
-            const visibleCanonicalIds = new Set();
-            const perBucketIndex = {};
-
-            Object.keys(STICKER_CATALOG).forEach((canonicalId) => {
-                const card = findStickerCardByCanonicalId(canonicalId);
-                if (!card) return;
-
-                visibleCanonicalIds.add(canonicalId);
-
-                const bucket = hideExpirationTexts(card, nowWall);
-                normalizeStickerRings(card);
-
-                const rankKey = canonicalId + "|" + bucket;
-                const idx = perBucketIndex[rankKey] || 0;
-                perBucketIndex[rankKey] = idx + 1;
-                const instanceKey = canonicalId + "|" + bucket + "|#" + idx;
-
-                if (!state.stickers[canonicalId]) {
-                    state.stickers[canonicalId] = {
-                        count: 0,
-                        templateHtml: buildCleanTemplate(card),
-                        seenKeys: []
-                    };
-                }
-
-                const entry = state.stickers[canonicalId];
-                entry.templateHtml = buildCleanTemplate(card);
-
-                if (allowIncrement && !entry.seenKeys.includes(instanceKey)) {
-                    entry.seenKeys.push(instanceKey);
-                    entry.count += 1;
-                }
-
-                applyCounterBadge(card, entry.count);
+        root.querySelectorAll("script,style,foreignObject,iframe,object,embed,link,meta,a,image,use").forEach((n) => n.remove());
+        [root].concat(Array.from(root.querySelectorAll("*"))).forEach((el) => {
+            Array.from(el.attributes).forEach((attr) => {
+                const n = attr.name.toLowerCase();
+                if (n.startsWith("on") || n === "id" || n === "href" || n === "xlink:href") el.removeAttribute(attr.name);
             });
-
-            cleanupDuplicateReinjected(visibleCanonicalIds);
-
-            const targetGrid = document.querySelector(GIFTS_GRID_SELECTOR);
-            if (allowReinject && targetGrid) {
-                reinjectMissingStickers(state, visibleCanonicalIds, nowWall, targetGrid, currentLang);
-            }
-
-            saveState(state);
-        } finally {
-            isRunning = false;
-        }
+        });
+        return document.importNode(root, true);
     }
 
-    function resetWaitCycle() {
-        waitStartMono = performance.now();
-        clearTimeout(settleTimer);
-        settleTimer = null;
+    // ---------------------------------------------------------------- Archive (stickers sans exemplaire visible)
+    function removeArchive() {
+        document.querySelectorAll("[data-ttl-archive]").forEach((el) => el.remove());
     }
 
-    function scheduleSmoothRun() {
-        if (window.location.pathname !== lastPathname) {
-            lastPathname = window.location.pathname;
-            removeAllReinjected();
-            resetWaitCycle();
+    function stickerLabel(sticker, id, lang) {
+        return sticker.names[lang] || sticker.names.fr || sticker.names.en || id;
+    }
+
+    function buildArchivedCard(sticker, id, lang) {
+        const card = document.createElement("div");
+        card.setAttribute("data-ttl-archived-card", id);
+        card.style.cssText =
+            "display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;padding:.5rem .25rem;text-align:center;";
+
+        const badgeWrap = document.createElement("span");
+        badgeWrap.style.cssText = "display:block;margin-bottom:8px;";
+        const badge = parseBadge(sticker.badge);
+        if (badge) {
+            normalizeRings(badge);
+            badgeWrap.appendChild(badge);
+        }
+        card.appendChild(badgeWrap);
+
+        const name = document.createElement("span");
+        name.className = "text-base w-full font-semibold break-words";
+        name.style.cssText = "width:100%;font-weight:600;word-break:break-word;";
+        name.textContent = stickerLabel(sticker, id, lang);
+        card.appendChild(name);
+
+        if (CONFIG.markArchived) {
+            const tag = document.createElement("span");
+            tag.className = "text-xs";
+            tag.style.cssText = "opacity:.65;font-size:.75rem;";
+            tag.textContent = I18N[lang].archived;
+            card.appendChild(tag);
         }
 
-        if (!isHomePage()) {
-            removeAllReinjected();
+        setCounter(card, sticker.instances.length);
+        return card;
+    }
+
+    function renderArchive(state, liveIds, section, liveGrid, lang) {
+        const archived = Object.entries(state.stickers)
+            .filter(([id, s]) => s.instances.length > 0 && s.badge && !liveIds.has(id))
+            .sort((a, b) => stickerLabel(a[1], a[0], lang).localeCompare(stickerLabel(b[1], b[0], lang)));
+
+        const existing = document.querySelector("[data-ttl-archive]");
+        if (!archived.length) {
+            if (existing) existing.remove();
             return;
         }
 
-        if (waitStartMono === null) waitStartMono = performance.now();
+        const mode = liveGrid ? "after" : "standalone";
+        const sig = mode + "|" + lang + "|" + archived.map(([id, s]) => id + ":" + s.instances.length + ":" + (s.names[lang] || "")).join(",");
+        const stillGood =
+            existing &&
+            document.contains(existing) &&
+            existing.getAttribute("data-ttl-sig") === sig &&
+            (mode === "standalone" || existing.previousElementSibling === liveGrid);
+        if (stillGood) return;
+        if (existing) existing.remove();
 
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-            if (!observer) return;
-            observer.disconnect();
-            run({ allowReinject: false });
-            observer.observe(document.body, { childList: true, subtree: true });
-        }, 150);
+        const wrap = document.createElement("div");
+        wrap.setAttribute("data-ttl-archive", "true");
+        wrap.setAttribute("data-ttl-sig", sig);
 
-        clearTimeout(settleTimer);
-        const elapsed = performance.now() - waitStartMono;
-        const hasGrid = Boolean(document.querySelector(GIFTS_GRID_SELECTOR));
+        let container = null;
+        if (mode === "standalone") {
+            const refLabel = section.querySelector("p.uppercase");
+            container = refLabel ? refLabel.parentElement : section;
 
-        if (hasGrid || elapsed >= MAX_WAIT_MS) {
-            settleTimer = setTimeout(() => {
-                if (!observer) return;
-                observer.disconnect();
-                run({ allowReinject: true });
-                observer.observe(document.body, { childList: true, subtree: true });
-            }, SETTLE_DELAY_MS);
+            const sep = document.createElement("div");
+            sep.setAttribute("role", "separator");
+            sep.className = "shrink-0 border-solid border-t border-brand-900/20 dark:border-white/15 w-full my-3";
+            wrap.appendChild(sep);
+
+            const label = document.createElement("p");
+            label.className = refLabel ? refLabel.className : "text-xs font-mono font-medium uppercase";
+            label.textContent = I18N[lang].gifts;
+            wrap.appendChild(label);
+        } else {
+            wrap.style.marginTop = ".75rem";
         }
+
+        const grid = document.createElement("div");
+        grid.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;";
+        if (mode === "standalone") grid.style.marginTop = ".5rem";
+        archived.forEach(([id, s]) => grid.appendChild(buildArchivedCard(s, id, lang)));
+        wrap.appendChild(grid);
+
+        if (mode === "after") liveGrid.insertAdjacentElement("afterend", wrap);
+        else container.appendChild(wrap);
     }
 
-    function hookHistoryNavigation() {
-        ["pushState", "replaceState"].forEach((method) => {
-            const orig = history[method];
-            history[method] = function (...args) {
-                const res = orig.apply(this, args);
-                window.dispatchEvent(new Event("ttl:routechange"));
-                return res;
-            };
-        });
+    // ---------------------------------------------------------------- Scan principal
+    // Le site peut répartir les cartes dans plusieurs conteneurs (ex. "Voir plus / Voir moins") :
+    // on prend donc TOUTES les cartes-stickers de la section, pas seulement celles d'une grille.
+    function findLiveCards(section) {
+        return Array.from(section.querySelectorAll("button[aria-label]")).filter(
+            (b) => !b.closest("[data-ttl-archive]") && b.querySelector(".geodesic-badge")
+        );
+    }
 
-        window.addEventListener("popstate", () => {
-            resetWaitCycle();
-            scheduleSmoothRun();
-        });
-        window.addEventListener("ttl:routechange", () => {
-            resetWaitCycle();
-            scheduleSmoothRun();
-        });
-        window.addEventListener("storage", (e) => {
-            if (e.key === "lang") {
-                removeAllReinjected();
-                scheduleSmoothRun();
+    let homeSince = performance.now();
+
+    // Retourne un délai (ms) si un nouveau passage est nécessaire sans attendre une mutation du DOM.
+    function scan() {
+        if (!isHome()) {
+            removeArchive();
+            return;
+        }
+        const section = document.querySelector(WINS);
+        if (!section) return;
+
+        ensureStyles();
+        if (CONFIG.hideExpiry) hideExpiryTooltips();
+
+        const lang = getLang();
+        const now = Date.now();
+        const state = loadState();
+        let dirty = false;
+
+        const cards = findLiveCards(section);
+        const liveGrid = cards.length ? cards[0].parentElement : null;
+
+        const byId = new Map();
+        for (const card of cards) {
+            const info = readCard(card, now);
+            if (!info.name) continue;
+            const res = resolveSticker(state, info, lang);
+            if (res.changed) dirty = true;
+            if (!state.stickers[res.id].badge) {
+                const b = captureBadge(card);
+                if (b) {
+                    state.stickers[res.id].badge = b;
+                    dirty = true;
+                }
             }
-        });
+            if (!byId.has(res.id)) byId.set(res.id, []);
+            byId.get(res.id).push({ card, est: { exp: info.exp, prec: info.prec } });
+        }
+
+        const liveIds = new Set(byId.keys());
+        for (const [id, list] of byId) {
+            const sticker = state.stickers[id];
+            if (reconcile(sticker, list.map((x) => x.est), now)) dirty = true;
+
+            list.forEach((item, i) => {
+                if (CONFIG.hideExpiry) {
+                    hideExpiryTexts(item.card);
+                    normalizeRings(item.card);
+                }
+                // Total affiché sur la première carte du sticker (évite "x5 x5" si plusieurs exemplaires visibles)
+                setCounter(item.card, i === 0 ? sticker.instances.length : null);
+            });
+        }
+
+        if (dirty) saveState(state);
+
+        const waited = performance.now() - homeSince;
+        if (liveGrid || waited >= CONFIG.archiveDelayMs) {
+            renderArchive(state, liveIds, section, liveGrid, lang);
+            return;
+        }
+        return CONFIG.archiveDelayMs - waited + 50;
     }
 
-    window.runStickerTracker = () => run({ allowReinject: true });
-    window.resetStickerTracker = () => {
-        localStorage.removeItem(STORAGE_KEY);
-        removeAllReinjected();
+    // ---------------------------------------------------------------- Menu : stats / export / import / reset
+    function mergeInto(base, incoming) {
+        for (const [id, s] of Object.entries(incoming.stickers)) {
+            if (!base.stickers[id]) base.stickers[id] = newSticker();
+            const target = base.stickers[id];
+            for (const l of ["fr", "en"]) if (!target.names[l] && s.names[l]) target.names[l] = s.names[l];
+            for (const g of s.glyphs) if (!target.glyphs.includes(g)) target.glyphs.push(g);
+            target.glyphs = target.glyphs.slice(-CONFIG.maxGlyphs);
+            if (!target.badge && s.badge) target.badge = s.badge;
+
+            for (const inst of s.instances) {
+                const dup = target.instances.some((x) => {
+                    if (x.exp == null || inst.exp == null) return false;
+                    return Math.abs(x.exp - inst.exp) <= (x.prec + inst.prec) / 2 + CONFIG.baseToleranceMs;
+                });
+                const nullDup = inst.exp == null && target.instances.some((x) => x.exp == null);
+                if (!dup && !nullDup) target.instances.push(inst);
+            }
+        }
+        return base;
+    }
+
+    function showStats() {
+        const lang = getLang();
+        const state = loadState();
+        const rows = Object.entries(state.stickers)
+            .filter(([, s]) => s.instances.length)
+            .map(([id, s]) => stickerLabel(s, id, lang) + " : x" + s.instances.length);
+        const total = Object.values(state.stickers).reduce((n, s) => n + s.instances.length, 0);
+        alert(rows.length ? rows.join("\n") + "\n\n" + I18N[lang].total + " : " + total : I18N[lang].empty);
+    }
+
+    function exportState() {
+        const blob = new Blob([JSON.stringify(loadState(), null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "42-stickers-" + new Date().toISOString().slice(0, 10) + ".json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+
+    function importState() {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "application/json,.json";
+        input.addEventListener("change", () => {
+            const file = input.files && input.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                try {
+                    const incoming = sanitizeState(JSON.parse(String(reader.result)));
+                    saveState(mergeInto(loadState(), incoming));
+                    alert(t().importOk);
+                    schedule();
+                } catch {
+                    alert(t().importKo);
+                }
+            };
+            reader.readAsText(file);
+        });
+        input.click();
+    }
+
+    function resetState() {
+        if (!confirm(t().resetAsk)) return;
+        try { if (hasGM) GM_setValue(STORAGE_KEY, ""); } catch { /* ignore */ }
+        try {
+            localStorage.removeItem(STORAGE_KEY);
+            localStorage.removeItem(LEGACY_KEY);
+        } catch { /* ignore */ }
+        removeArchive();
         document.querySelectorAll("[data-ttl-counter]").forEach((el) => el.remove());
-        console.log("Sticker tracker reset.");
-    };
+        schedule();
+    }
+
+    function registerMenu() {
+        if (typeof GM_registerMenuCommand !== "function") return;
+        const m = t();
+        GM_registerMenuCommand(m.menuStats, showStats);
+        GM_registerMenuCommand(m.menuExport, exportState);
+        GM_registerMenuCommand(m.menuImport, importState);
+        GM_registerMenuCommand(m.menuReset, resetState);
+    }
+
+    // ---------------------------------------------------------------- Boucle (SPA : on observe le DOM)
+    let observer = null;
+    let timer = null;
+    let lastPath = window.location.pathname;
+
+    function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(run, typeof delay === "number" ? delay : CONFIG.debounceMs);
+    }
+
+    function run() {
+        if (observer) observer.disconnect();
+        let retry;
+        try {
+            retry = scan();
+        } catch (err) {
+            console.error("[42 TTL Sticker Saver]", err);
+        } finally {
+            if (observer) observer.observe(document.body, { childList: true, subtree: true });
+        }
+        if (typeof retry === "number") schedule(retry);
+    }
 
     function start() {
-        ensureStyles();
-        resetWaitCycle();
-        hookHistoryNavigation();
-        scheduleSmoothRun();
-
-        observer = new MutationObserver(scheduleSmoothRun);
+        registerMenu();
+        observer = new MutationObserver(() => schedule());
         observer.observe(document.body, { childList: true, subtree: true });
+
+        // Changement de route (le site est une SPA)
+        setInterval(() => {
+            if (window.location.pathname !== lastPath) {
+                lastPath = window.location.pathname;
+                homeSince = performance.now();
+                if (!isHome()) removeArchive();
+                schedule();
+            }
+        }, 1000);
+
+        // Changement de langue faite dans un autre onglet
+        window.addEventListener("storage", (e) => {
+            if (e.key === "lang") schedule();
+        });
+
+        schedule();
     }
 
     if (document.readyState === "loading") {
