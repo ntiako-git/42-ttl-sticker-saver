@@ -11,8 +11,8 @@
 // @grant        GM_registerMenuCommand
 // ==/UserScript==
 //
-// @updateURL    https://raw.githubusercontent.com/<toi>/<repo>/main/42-ttl-sticker-saver.user.js
-// @downloadURL  https://raw.githubusercontent.com/<toi>/<repo>/main/42-ttl-sticker-saver.user.js
+// @updateURL    https://raw.githubusercontent.com/ntiako-git/42-ttl-sticker-saver/refs/heads/main/42-ttl-sticker-saver.js
+// @downloadURL  https://raw.githubusercontent.com/ntiako-git/42-ttl-sticker-saver/refs/heads/main/42-ttl-sticker-saver.js
 
 (function () {
     "use strict";
