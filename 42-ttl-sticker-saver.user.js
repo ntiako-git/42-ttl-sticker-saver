@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         42 TTL Sticker Saver
 // @namespace    https://github.com/ntiako-git/42-ttl-sticker-saver
-// @version      1.0.1
+// @version      1.0.2
 // @description  Garde en local les stickers du LMS TTL de 42 (même expirés) et affiche le total par sticker. Aucune donnée ne quitte ton navigateur.
+// @homepageURL  https://github.com/ntiako-git/42-ttl-sticker-saver
+// @supportURL   https://github.com/ntiako-git/42-ttl-sticker-saver/issues
+// @updateURL    https://raw.githubusercontent.com/ntiako-git/42-ttl-sticker-saver/main/42-ttl-sticker-saver.user.js
+// @downloadURL  https://raw.githubusercontent.com/ntiako-git/42-ttl-sticker-saver/main/42-ttl-sticker-saver.user.js
 // @match        https://intra.42.tech/*
 // @run-at       document-idle
 // @noframes
@@ -11,8 +15,10 @@
 // @grant        GM_registerMenuCommand
 // ==/UserScript==
 //
-// @updateURL    https://raw.githubusercontent.com/ntiako-git/42-ttl-sticker-saver/refs/heads/main/42-ttl-sticker-saver.js
-// @downloadURL  https://raw.githubusercontent.com/ntiako-git/42-ttl-sticker-saver/refs/heads/main/42-ttl-sticker-saver.js
+// Principe : le script LIT uniquement ce que la page d'accueil affiche déjà, le range dans le stockage local
+// du navigateur (stockage Tampermonkey + copie localStorage) et réaffiche les stickers expirés.
+// Aucune requête réseau, aucune écriture côté 42. Désactive le script et tout redevient normal.
+// Pour publier une mise à jour : incrémente @version, puis push (Tampermonkey met à jour tout seul).
 
 (function () {
     "use strict";
@@ -106,7 +112,10 @@
             /disparait\s+dans/.test(clean) ||
             /disappears\s+in/.test(clean) ||
             /expires?\s+in/.test(clean) ||
-            /\bencore\s+\d/.test(clean) ||
+            // "Encore 45m", "45m left", "45m restantes", "Xh remaining"...
+            (/\d/.test(clean) && /\b(encore|left|restantes?|restants?|remaining)\b/.test(clean)) ||
+            // durée seule : "45m", "1d 18h", "5h 20m"
+            /^(\d+\s*(?:d|j|h|min|m)\s*)+$/.test(clean) ||
             /\b\d+\s*[jd]\s+\d+\s*h\b/.test(clean) ||
             /\b\d+\s*h\s+\d+\s*m/.test(clean) ||
             /\b\d{1,2}\s+(janv|fevr|mars|avr|mai|juin|juil|aout|sept|oct|nov|dec)/.test(clean) ||
@@ -380,13 +389,26 @@
     }
 
     // ---------------------------------------------------------------- DOM : styles, masquage, anneaux
+    // Le LMS réécrit l'anneau (stroke-dasharray) chaque minute. Une règle CSS l'emporte toujours sur un attribut
+    // de présentation SVG : on force donc l'anneau "plein" en CSS plutôt que de courir derrière React.
     function ensureStyles() {
         if (document.getElementById(STYLE_ID)) return;
         const style = document.createElement("style");
         style.id = STYLE_ID;
-        style.textContent =
-            '[data-ttl-hidden-expiry="true"],[data-ttl-decorative-ring="true"]{display:none!important}' +
-            '[role="tooltip"]{transition:none!important}';
+        const ring = WINS + " .geodesic-badge ";
+        const css = [
+            '[data-ttl-hidden-expiry="true"]{display:none!important}',
+            '[role="tooltip"]{transition:none!important}'
+        ];
+        if (CONFIG.hideExpiry) {
+            css.push(
+                // anneau de progression -> toujours plein
+                ring + 'circle[pathLength="100"],' + ring + 'circle[data-ttl-ring="progress"]{stroke-dasharray:100 100!important;stroke-dashoffset:0!important;transition:none!important}',
+                // anneau pointillé et point repère -> masqués (ils matérialisent le temps restant)
+                ring + 'circle[stroke-dasharray="1.6 1.6"],' + ring + 'circle[r="2"],' + ring + 'circle[data-ttl-ring="decor"]{display:none!important}'
+            );
+        }
+        style.textContent = css.join("\n");
         (document.head || document.documentElement).appendChild(style);
     }
 
@@ -398,13 +420,21 @@
         });
     }
 
+    // Liste blanche : dans une carte on ne garde que le badge, le nom et notre compteur.
+    // Tout autre texte (Encore 45m, 45m left, 45m restantes, date...) est masqué, quelle que soit sa formulation.
     function hideExpiryTexts(card) {
-        card.querySelectorAll("span,p,time,small").forEach((el) => {
-            if (el.hasAttribute("data-ttl-counter") || el.querySelector("svg")) return;
-            if (isExpiryString(el.textContent || "")) el.setAttribute("data-ttl-hidden-expiry", "true");
+        const nameEl = card.querySelector("span.font-semibold");
+        card.querySelectorAll("*").forEach((el) => {
+            if (el === nameEl || el.closest("[data-ttl-counter]") || el.closest(".geodesic-badge")) return;
+            const ownText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());
+            // Sans nom identifiable on retombe sur la détection par motif, pour ne jamais cacher le nom.
+            if (ownText && (nameEl || isExpiryString(el.textContent || ""))) {
+                if (el.getAttribute("data-ttl-hidden-expiry") !== "true") el.setAttribute("data-ttl-hidden-expiry", "true");
+            }
         });
     }
 
+    // Filet de sécurité : le CSS fait l'essentiel, ceci marque les cercles dont les attributs auraient un autre format.
     function normalizeRings(root) {
         root.querySelectorAll('svg[viewBox="0 0 64 64"]').forEach((svg) => {
             svg.querySelectorAll("circle").forEach((circle) => {
@@ -412,16 +442,8 @@
                 const radius = Number(circle.getAttribute("r") || "0");
                 const dotted = parts.length === 2 && Number(parts[0]) <= 3 && Number(parts[1]) <= 3;
                 const smallDot = radius > 0 && radius <= 3.5;
-
-                if (dotted || smallDot) {
-                    circle.setAttribute("data-ttl-decorative-ring", "true");
-                    return;
-                }
-                if (circle.getAttribute("pathLength") === "100" || parts.length === 2) {
-                    circle.setAttribute("pathLength", "100");
-                    if (circle.getAttribute("stroke-dasharray") !== "100 100") circle.setAttribute("stroke-dasharray", "100 100");
-                    if (circle.getAttribute("stroke-dashoffset") !== "0") circle.setAttribute("stroke-dashoffset", "0");
-                }
+                if (dotted || smallDot) circle.setAttribute("data-ttl-ring", "decor");
+                else if (circle.getAttribute("pathLength") === "100" || parts.length === 2) circle.setAttribute("data-ttl-ring", "progress");
             });
         });
     }
@@ -752,6 +774,7 @@
 
     function start() {
         registerMenu();
+        ensureStyles();
         observer = new MutationObserver(() => schedule());
         observer.observe(document.body, { childList: true, subtree: true });
 
@@ -764,6 +787,11 @@
                 schedule();
             }
         }, 1000);
+
+        // Filet de sécurité : rescan léger toutes les 20 s sur l'accueil (compteurs / masquages remis si le LMS re-rend)
+        setInterval(() => {
+            if (isHome()) schedule();
+        }, 20000);
 
         // Changement de langue faite dans un autre onglet
         window.addEventListener("storage", (e) => {
