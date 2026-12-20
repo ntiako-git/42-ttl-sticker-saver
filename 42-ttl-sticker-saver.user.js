@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         42 TTL Sticker Saver
 // @namespace    https://github.com/ntiako-git/42-ttl-sticker-saver
-// @version      1.0.2
+// @version      1.1.0
 // @description  Garde en local les stickers du LMS TTL de 42 (même expirés) et affiche le total par sticker. Aucune donnée ne quitte ton navigateur.
 // @homepageURL  https://github.com/ntiako-git/42-ttl-sticker-saver
 // @supportURL   https://github.com/ntiako-git/42-ttl-sticker-saver/issues
@@ -18,7 +18,6 @@
 // Principe : le script LIT uniquement ce que la page d'accueil affiche déjà, le range dans le stockage local
 // du navigateur (stockage Tampermonkey + copie localStorage) et réaffiche les stickers expirés.
 // Aucune requête réseau, aucune écriture côté 42. Désactive le script et tout redevient normal.
-// Pour publier une mise à jour : incrémente @version, puis push (Tampermonkey met à jour tout seul).
 
 (function () {
     "use strict";
@@ -30,7 +29,12 @@
         debounceMs: 500,           // délai après la dernière mutation du DOM avant de scanner
         archiveDelayMs: 2500,      // attente avant d'afficher l'archive si la grille de cadeaux n'est pas (encore) là
         baseToleranceMs: 30 * 60 * 1000, // marge de rapprochement entre deux lectures du même sticker
-        maxGlyphs: 8
+        maxGlyphs: 8,
+        notify: true,              // notifications "Nouveau sticker" / "Sticker expiré"
+        notifyOnExpire: true,      // false = pas de notification quand un sticker disparaît du LMS
+        notifDurationMs: 6000,     // durée d'affichage avant disparition automatique
+        maxNotifs: 4,              // taille maximale de la pile
+        goneGraceMs: 10 * 60 * 1000
     };
 
     const STORAGE_KEY = "ttl_sticker_saver_v3";
@@ -57,7 +61,9 @@
             menuImport: "Stickers : importer (JSON)", menuReset: "Stickers : tout r\u00e9initialiser",
             empty: "Aucun sticker enregistr\u00e9 pour l'instant.",
             resetAsk: "Effacer TOUS les stickers enregistr\u00e9s par le script ? (action irr\u00e9versible, pense \u00e0 exporter avant)",
-            importOk: "Import termin\u00e9.", importKo: "Fichier invalide."
+            importOk: "Import termin\u00e9.", importKo: "Fichier invalide.",
+            notifNew: "Nouveau sticker", notifGone: "Sticker expir\u00e9 c\u00f4t\u00e9 42",
+            kept: "conserv\u00e9", close: "Fermer"
         },
         en: {
             gifts: "Gifts", archived: "expired", total: "Total",
@@ -65,7 +71,9 @@
             menuImport: "Stickers: import (JSON)", menuReset: "Stickers: reset everything",
             empty: "No sticker saved yet.",
             resetAsk: "Erase ALL stickers saved by the script? (cannot be undone, export first)",
-            importOk: "Import done.", importKo: "Invalid file."
+            importOk: "Import done.", importKo: "Invalid file.",
+            notifNew: "New sticker", notifGone: "Sticker expired on 42",
+            kept: "kept", close: "Close"
         }
     };
 
@@ -162,7 +170,7 @@
     }
 
     function emptyState() {
-        return { v: 3, stickers: {} };
+        return { v: 3, notifInit: true, stickers: {} };
     }
 
     function num(v, fallback) {
@@ -172,6 +180,8 @@
     function sanitizeState(raw) {
         const out = emptyState();
         if (!raw || typeof raw !== "object" || !raw.stickers || typeof raw.stickers !== "object") return out;
+        // Absent = données d'une version sans notifications : on initialise en silence (pas de rafale de notifs).
+        out.notifInit = raw.notifInit === true;
 
         for (const [id, s] of Object.entries(raw.stickers)) {
             if (!s || typeof s !== "object") continue;
@@ -189,7 +199,8 @@
                     exp: num(i.exp, null),
                     prec: num(i.prec, HOUR) > 0 ? num(i.prec, HOUR) : HOUR,
                     first: num(i.first, 0),
-                    last: num(i.last, 0)
+                    last: num(i.last, 0),
+                    gone: i.gone === true
                 }));
             out.stickers[String(id).slice(0, 64)] = {
                 names,
@@ -203,6 +214,7 @@
 
     function migrateLegacy() {
         const state = emptyState();
+        state.notifInit = false;
         let parsed;
         try {
             parsed = JSON.parse(localStorage.getItem(LEGACY_KEY) || "null");
@@ -334,13 +346,14 @@
     // ---------------------------------------------------------------- Dédoublonnage par proximité d'expiration
     // Chaque exemplaire = un instant d'expiration estimé. Une carte visible est rattachée à l'exemplaire
     // connu le plus proche (un pour un) ; sinon c'est un nouvel exemplaire -> +1.
-    function reconcile(sticker, estimates, now) {
+    function reconcile(sticker, estimates, now, matched) {
         let changed = false;
+        let added = 0;
         const pairs = [];
         estimates.forEach((e, ei) => {
             if (e.exp == null) return;
             sticker.instances.forEach((inst, ii) => {
-                if (inst.exp == null) return;
+                if (inst.exp == null || inst.gone) return;
                 const tol = (e.prec + inst.prec) / 2 + CONFIG.baseToleranceMs;
                 const diff = Math.abs(e.exp - inst.exp);
                 if (diff <= tol) pairs.push({ ei, ii, diff });
@@ -356,6 +369,7 @@
             usedI.add(p.ii);
             const inst = sticker.instances[p.ii];
             const e = estimates[p.ei];
+            matched.add(inst);
             if (e.prec <= inst.prec && (inst.exp !== e.exp || inst.prec !== e.prec)) {
                 inst.exp = e.exp;
                 inst.prec = e.prec;
@@ -377,15 +391,19 @@
                 if (idx >= 0) {
                     usedI.add(idx);
                     sticker.instances[idx].last = now;
+                    matched.add(sticker.instances[idx]);
                     changed = true;
                     return;
                 }
             }
-            sticker.instances.push({ exp: e.exp, prec: e.prec, first: now, last: now });
+            const inst = { exp: e.exp, prec: e.prec, first: now, last: now, gone: false };
+            sticker.instances.push(inst);
+            matched.add(inst);
             changed = true;
+            added++;
         });
 
-        return changed;
+        return { changed, added };
     }
 
     // ---------------------------------------------------------------- DOM : styles, masquage, anneaux
@@ -396,9 +414,38 @@
         const style = document.createElement("style");
         style.id = STYLE_ID;
         const ring = WINS + " .geodesic-badge ";
+        const nring = "[data-ttl-notifs] .geodesic-badge ";
         const css = [
             '[data-ttl-hidden-expiry="true"]{display:none!important}',
-            '[role="tooltip"]{transition:none!important}'
+            '[role="tooltip"]{transition:none!important}',
+
+            // ---- Notifications (DA cosmique du LMS : verre sombre, coin haut-gauche arrondi, étoiles, mono)
+            '[data-ttl-notifs]{position:fixed;right:20px;bottom:20px;width:min(340px,calc(100vw - 40px));height:68px;z-index:2147483000;pointer-events:none}',
+            '.ttl-notif{position:absolute;left:0;right:0;bottom:0;height:68px;z-index:calc(100 - var(--i,0));pointer-events:auto;opacity:0;transform:translateY(26px) scale(.94);transform-origin:50% 100%;transition:transform .55s cubic-bezier(.22,1,.36,1),opacity .4s ease;will-change:transform,opacity}',
+            '.ttl-notif::after{content:"";position:absolute;left:0;right:0;top:100%;height:10px}',
+            '.ttl-notif.ttl-show{opacity:calc(1 - var(--i,0) * .24);transform:translateY(calc(var(--i,0) * -10px)) scale(calc(1 - var(--i,0) * .045))}',
+            '[data-ttl-notifs]:hover .ttl-notif.ttl-show{opacity:1;transform:translateY(calc(var(--i,0) * -78px)) scale(1)}',
+            '.ttl-notif.ttl-leave{opacity:0!important;transform:translateX(36px) scale(.96)!important;transition:transform .4s ease,opacity .3s ease}',
+            '.ttl-notif-in{position:relative;box-sizing:border-box;height:100%;display:flex;align-items:center;gap:12px;padding:10px 40px 10px 12px;overflow:hidden;color:#fff;border-radius:22px 3px 3px 3px;border:1px solid rgba(150,140,255,.28);' +
+            'background:radial-gradient(1px 1px at 18% 26%,rgba(255,255,255,.75),transparent),radial-gradient(1px 1px at 74% 20%,rgba(255,255,255,.55),transparent),radial-gradient(1.5px 1.5px at 88% 70%,rgba(190,170,255,.7),transparent),radial-gradient(120% 150% at 0% 0%,rgba(96,78,210,.38),transparent 58%),linear-gradient(135deg,rgba(20,22,60,.95),rgba(8,10,30,.95));' +
+            'box-shadow:0 12px 34px rgba(4,4,24,.6),0 0 24px rgba(110,90,255,.16),inset 0 1px 0 rgba(255,255,255,.07);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}',
+            '.ttl-notif[data-kind="gone"] .ttl-notif-in{border-color:rgba(255,190,120,.3)}',
+            '.ttl-notif-icon{flex:0 0 auto;width:44px;height:44px;display:grid;place-items:center;font-size:22px;color:#c9c0ff}',
+            '.ttl-notif-text{min-width:0;display:flex;flex-direction:column;gap:3px}',
+            '.ttl-notif-label{font-family:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:rgba(190,185,255,.9)}',
+            '.ttl-notif[data-kind="gone"] .ttl-notif-label{color:rgba(255,200,140,.92)}',
+            '.ttl-notif-name{font-size:14px;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+            '.ttl-notif-close{position:absolute;top:7px;right:8px;width:22px;height:22px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:transparent;color:rgba(255,255,255,.55);font-size:17px;line-height:1;cursor:pointer;transition:background .2s,color .2s}',
+            '.ttl-notif-close:hover{background:rgba(255,255,255,.1);color:#fff}',
+            '.ttl-notif-bar{position:absolute;left:0;bottom:0;height:2px;width:100%;transform-origin:0 50%;background:linear-gradient(90deg,#7c6cff,#c58bff,#6fd3ff);animation:ttl-bar var(--ttl-dur,6s) linear forwards}',
+            '@keyframes ttl-bar{from{transform:scaleX(1)}to{transform:scaleX(0)}}',
+            '[data-ttl-notifs]:hover .ttl-notif-bar{animation-play-state:paused}',
+            '@media (prefers-reduced-motion:reduce){.ttl-notif{transition:opacity .2s ease}}',
+            // badge réduit dans les notifications, anneau toujours plein
+            nring + '{width:44px!important;height:44px!important;filter:none!important}',
+            nring + '>svg{width:100%!important;height:100%!important}',
+            nring + 'circle[pathLength="100"],' + nring + 'circle[data-ttl-ring="progress"]{stroke-dasharray:100 100!important;stroke-dashoffset:0!important}',
+            nring + 'circle[stroke-dasharray="1.6 1.6"],' + nring + 'circle[r="2"],' + nring + 'circle[data-ttl-ring="decor"]{display:none!important}'
         ];
         if (CONFIG.hideExpiry) {
             css.push(
@@ -471,7 +518,11 @@
         if (!el) return "";
         const clone = el.cloneNode(true);
         clone.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
-        clone.querySelectorAll("[data-ttl-hidden-expiry]").forEach((n) => n.removeAttribute("data-ttl-hidden-expiry"));
+        [clone].concat(Array.from(clone.querySelectorAll("*"))).forEach((n) => {
+            Array.from(n.attributes).forEach((a) => {
+                if (a.name.startsWith("data-ttl-")) n.removeAttribute(a.name);
+            });
+        });
         const html = clone.outerHTML;
         return html.length < 20000 ? html : "";
     }
@@ -487,7 +538,7 @@
         [root].concat(Array.from(root.querySelectorAll("*"))).forEach((el) => {
             Array.from(el.attributes).forEach((attr) => {
                 const n = attr.name.toLowerCase();
-                if (n.startsWith("on") || n === "id" || n === "href" || n === "xlink:href") el.removeAttribute(attr.name);
+                if (n.startsWith("on") || n.startsWith("data-ttl-") || n === "id" || n === "href" || n === "xlink:href") el.removeAttribute(attr.name);
             });
         });
         return document.importNode(root, true);
@@ -495,20 +546,23 @@
 
     // ---------------------------------------------------------------- Archive (stickers sans exemplaire visible)
     function removeArchive() {
-        document.querySelectorAll("[data-ttl-archive]").forEach((el) => el.remove());
+        document.querySelectorAll("[data-ttl-archive],[data-ttl-archived-card]").forEach((el) => el.remove());
     }
 
     function stickerLabel(sticker, id, lang) {
         return sticker.names[lang] || sticker.names.fr || sticker.names.en || id;
     }
 
+    // Même structure et mêmes classes qu'une carte du LMS : l'archivée est indiscernable d'une vraie.
     function buildArchivedCard(sticker, id, lang) {
         const card = document.createElement("div");
+        card.className = "group flex min-w-0 flex-col items-center gap-0.5 rounded-md px-1 py-2 text-center";
         card.setAttribute("data-ttl-archived-card", id);
         card.style.cssText =
             "display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;padding:.5rem .25rem;text-align:center;";
 
         const badgeWrap = document.createElement("span");
+        badgeWrap.className = "mb-2 block";
         badgeWrap.style.cssText = "display:block;margin-bottom:8px;";
         const badge = parseBadge(sticker.badge);
         if (badge) {
@@ -535,57 +589,77 @@
         return card;
     }
 
+    function archivedAreLast(grid) {
+        let seen = false;
+        for (const child of grid.children) {
+            if (child.hasAttribute("data-ttl-archived-card")) seen = true;
+            else if (seen) return false;
+        }
+        return true;
+    }
+
+    // - il reste au moins un sticker actif : les cartes archivées rejoignent SA grille (même grille, mêmes colonnes) ;
+    // - sinon : on crée notre propre section "Cadeaux" au même endroit qu'avant (fin du bloc Victoires).
     function renderArchive(state, liveIds, section, liveGrid, lang) {
         const archived = Object.entries(state.stickers)
             .filter(([id, s]) => s.instances.length > 0 && s.badge && !liveIds.has(id))
             .sort((a, b) => stickerLabel(a[1], a[0], lang).localeCompare(stickerLabel(b[1], b[0], lang)));
 
-        const existing = document.querySelector("[data-ttl-archive]");
+        const existing = Array.from(document.querySelectorAll("[data-ttl-archived-card]"));
+        const wrapper = document.querySelector("[data-ttl-archive]");
+        const clear = () => {
+            existing.forEach((el) => el.remove());
+            if (wrapper) wrapper.remove();
+        };
         if (!archived.length) {
-            if (existing) existing.remove();
+            clear();
             return;
         }
 
-        const mode = liveGrid ? "after" : "standalone";
+        const mode = liveGrid ? "grid" : "standalone";
         const sig = mode + "|" + lang + "|" + archived.map(([id, s]) => id + ":" + s.instances.length + ":" + (s.names[lang] || "")).join(",");
-        const stillGood =
-            existing &&
-            document.contains(existing) &&
-            existing.getAttribute("data-ttl-sig") === sig &&
-            (mode === "standalone" || existing.previousElementSibling === liveGrid);
-        if (stillGood) return;
-        if (existing) existing.remove();
+        const inPlace =
+            existing.length === archived.length &&
+            existing.every((el) => el.getAttribute("data-ttl-sig") === sig) &&
+            (mode === "grid"
+                ? !wrapper && existing.every((el) => el.parentElement === liveGrid) && archivedAreLast(liveGrid)
+                : !!wrapper && existing.every((el) => wrapper.contains(el)));
+        if (inPlace) return;
+        clear();
 
-        const wrap = document.createElement("div");
-        wrap.setAttribute("data-ttl-archive", "true");
-        wrap.setAttribute("data-ttl-sig", sig);
+        const cards = archived.map(([id, s]) => {
+            const c = buildArchivedCard(s, id, lang);
+            c.setAttribute("data-ttl-sig", sig);
+            return c;
+        });
 
-        let container = null;
-        if (mode === "standalone") {
-            const refLabel = section.querySelector("p.uppercase");
-            container = refLabel ? refLabel.parentElement : section;
-
-            const sep = document.createElement("div");
-            sep.setAttribute("role", "separator");
-            sep.className = "shrink-0 border-solid border-t border-brand-900/20 dark:border-white/15 w-full my-3";
-            wrap.appendChild(sep);
-
-            const label = document.createElement("p");
-            label.className = refLabel ? refLabel.className : "text-xs font-mono font-medium uppercase";
-            label.textContent = I18N[lang].gifts;
-            wrap.appendChild(label);
-        } else {
-            wrap.style.marginTop = ".75rem";
+        if (mode === "grid") {
+            cards.forEach((c) => liveGrid.appendChild(c));
+            return;
         }
 
+        const refLabel = section.querySelector("p.uppercase");
+        const container = refLabel ? refLabel.parentElement : section;
+        const wrap = document.createElement("div");
+        wrap.setAttribute("data-ttl-archive", "true");
+
+        const sep = document.createElement("div");
+        sep.setAttribute("role", "separator");
+        sep.className = "shrink-0 border-solid border-t border-brand-900/20 dark:border-white/15 w-full my-3";
+        wrap.appendChild(sep);
+
+        const label = document.createElement("p");
+        label.className = refLabel ? refLabel.className : "text-xs font-mono font-medium uppercase";
+        label.textContent = I18N[lang].gifts;
+        wrap.appendChild(label);
+
         const grid = document.createElement("div");
-        grid.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;";
-        if (mode === "standalone") grid.style.marginTop = ".5rem";
-        archived.forEach(([id, s]) => grid.appendChild(buildArchivedCard(s, id, lang)));
+        grid.className = "grid grid-cols-2 gap-3";
+        grid.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;margin-top:.5rem;";
+        cards.forEach((c) => grid.appendChild(c));
         wrap.appendChild(grid);
 
-        if (mode === "after") liveGrid.insertAdjacentElement("afterend", wrap);
-        else container.appendChild(wrap);
+        container.appendChild(wrap);
     }
 
     // ---------------------------------------------------------------- Scan principal
@@ -593,7 +667,7 @@
     // on prend donc TOUTES les cartes-stickers de la section, pas seulement celles d'une grille.
     function findLiveCards(section) {
         return Array.from(section.querySelectorAll("button[aria-label]")).filter(
-            (b) => !b.closest("[data-ttl-archive]") && b.querySelector(".geodesic-badge")
+            (b) => !b.closest("[data-ttl-archive],[data-ttl-archived-card]") && b.querySelector(".geodesic-badge")
         );
     }
 
@@ -614,6 +688,8 @@
         const lang = getLang();
         const now = Date.now();
         const state = loadState();
+        const silent = !state.notifInit; // première exécution depuis une version sans notifications
+        const events = [];
         let dirty = false;
 
         const cards = findLiveCards(section);
@@ -636,10 +712,13 @@
             byId.get(res.id).push({ card, est: { exp: info.exp, prec: info.prec } });
         }
 
+        const matched = new WeakSet();
         const liveIds = new Set(byId.keys());
         for (const [id, list] of byId) {
             const sticker = state.stickers[id];
-            if (reconcile(sticker, list.map((x) => x.est), now)) dirty = true;
+            const r = reconcile(sticker, list.map((x) => x.est), now, matched);
+            if (r.changed) dirty = true;
+            if (!silent) for (let k = 0; k < r.added; k++) events.push({ kind: "added", id });
 
             list.forEach((item, i) => {
                 if (CONFIG.hideExpiry) {
@@ -651,7 +730,26 @@
             });
         }
 
+        // Retrait : exemplaire connu dont l'expiration est dépassée et qui n'est plus affiché.
+        for (const [id, sticker] of Object.entries(state.stickers)) {
+            for (const inst of sticker.instances) {
+                if (inst.gone || inst.exp == null || matched.has(inst)) continue;
+                if (now > inst.exp + inst.prec / 2 + CONFIG.goneGraceMs) {
+                    inst.gone = true;
+                    dirty = true;
+                    if (!silent && CONFIG.notifyOnExpire) events.push({ kind: "gone", id });
+                }
+            }
+        }
+        if (silent) {
+            state.notifInit = true;
+            dirty = true;
+        }
+
         if (dirty) saveState(state);
+
+        // Une notification par sticker, légèrement décalées pour l'effet de pile.
+        events.forEach((ev, i) => setTimeout(() => showNotification(ev, state.stickers[ev.id], lang), i * 160));
 
         const waited = performance.now() - homeSince;
         if (liveGrid || waited >= CONFIG.archiveDelayMs) {
@@ -659,6 +757,96 @@
             return;
         }
         return CONFIG.archiveDelayMs - waited + 50;
+    }
+
+    // ---------------------------------------------------------------- Notifications (ajout / retrait)
+    const notifs = []; // la plus récente en premier
+
+    function ensureNotifRoot() {
+        let root = document.querySelector("[data-ttl-notifs]");
+        if (root && document.body.contains(root)) return root;
+        root = document.createElement("div");
+        root.setAttribute("data-ttl-notifs", "true");
+        root.setAttribute("role", "status");
+        root.setAttribute("aria-live", "polite");
+        document.body.appendChild(root);
+        return root;
+    }
+
+    function layoutNotifs() {
+        notifs.forEach((el, i) => el.style.setProperty("--i", String(i)));
+    }
+
+    function dismissNotif(el) {
+        const idx = notifs.indexOf(el);
+        if (idx < 0) return;
+        notifs.splice(idx, 1);
+        layoutNotifs(); // les autres glissent à leur nouvelle place
+        el.classList.add("ttl-leave");
+        setTimeout(() => el.remove(), 450);
+    }
+
+    function showNotification(ev, sticker, lang) {
+        if (!CONFIG.notify || !sticker) return;
+        ensureStyles();
+        const tr = I18N[lang];
+        const root = ensureNotifRoot();
+
+        const el = document.createElement("div");
+        el.className = "ttl-notif";
+        el.setAttribute("data-kind", ev.kind);
+        el.style.setProperty("--ttl-dur", CONFIG.notifDurationMs + "ms");
+
+        const inner = document.createElement("div");
+        inner.className = "ttl-notif-in";
+
+        const icon = document.createElement("span");
+        icon.className = "ttl-notif-icon";
+        const badge = parseBadge(sticker.badge);
+        if (badge) {
+            normalizeRings(badge);
+            icon.appendChild(badge);
+        } else {
+            icon.textContent = "\u2726";
+        }
+
+        const text = document.createElement("div");
+        text.className = "ttl-notif-text";
+        const label = document.createElement("div");
+        label.className = "ttl-notif-label";
+        label.textContent = ev.kind === "gone" ? tr.notifGone : tr.notifNew;
+        const name = document.createElement("div");
+        name.className = "ttl-notif-name";
+        name.textContent =
+            stickerLabel(sticker, ev.id, lang) +
+            (ev.kind === "gone" ? " \u00b7 " + tr.kept : " \u00b7 x" + sticker.instances.length);
+        text.appendChild(label);
+        text.appendChild(name);
+
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "ttl-notif-close";
+        close.setAttribute("aria-label", tr.close);
+        close.textContent = "\u00d7";
+        close.addEventListener("click", () => dismissNotif(el));
+
+        // Disparition automatique : la barre se vide, et c'est la fin de son animation qui ferme la notification
+        // (elle se met donc en pause toute seule quand la souris survole la pile).
+        const bar = document.createElement("div");
+        bar.className = "ttl-notif-bar";
+        bar.addEventListener("animationend", () => dismissNotif(el));
+
+        inner.appendChild(icon);
+        inner.appendChild(text);
+        inner.appendChild(close);
+        inner.appendChild(bar);
+        el.appendChild(inner);
+        root.appendChild(el);
+
+        notifs.unshift(el);
+        layoutNotifs();
+        while (notifs.length > CONFIG.maxNotifs) dismissNotif(notifs[notifs.length - 1]);
+        setTimeout(() => el.classList.add("ttl-show"), 30);
     }
 
     // ---------------------------------------------------------------- Menu : stats / export / import / reset
